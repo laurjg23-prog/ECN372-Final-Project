@@ -1,0 +1,266 @@
+/*************************************************************
+Compulsory Schooling Laws and Disability 
+Run regressions and create tables/figures
+2026-12-15
+*************************************************************/
+clear all
+set more off
+
+global path "/Users/jillianlaurienti/Desktop/STATA/Research/Compulsary School Laws"
+
+* Import cleaned data
+use "${path}/Clean Data/analysis_data.dta", clear
+
+* Begin results log
+capture log close
+log using "${path}/results_log.txt", text replace
+
+*Controls and fixed effects
+*FE = state of birth, birth year, survey year; SEs clustered by state of birth
+global X  "female race_black race_other ethn_hisp"
+global FE "stfips birthyr year"
+
+*(1) Naive OLS
+reg dis_any educ_years [pw=perwt], vce(cluster stfips)
+estimates store ols_naive
+
+*(2) OLS with controls and fixed effects
+reghdfe dis_any educ_years $X [pw=perwt], absorb($FE) vce(cluster stfips)
+estimates store ols_fe
+
+*(3) First stage: do the laws raise schooling?
+reghdfe educ_years csl_17 csl_18 $X [pw=perwt], absorb($FE) vce(cluster stfips)
+test csl_17 csl_18
+scalar F_first = r(F)
+estimates store first
+
+*(4) Reduced form: do the laws lower disability?
+reghdfe dis_any csl_17 csl_18 $X [pw=perwt], absorb($FE) vce(cluster stfips)
+estimates store reduced
+
+*(5) 2SLS: causal effect of education on disability
+ivreghdfe dis_any $X (educ_years = csl_17 csl_18) [pw=perwt], absorb($FE) cluster(stfips)
+estimates store iv
+
+*Robustness (2SLS)
+*(6) Men only
+ivreghdfe dis_any race_black race_other ethn_hisp (educ_years = csl_17 csl_18) ///
+    if female==0 [pw=perwt], absorb($FE) cluster(stfips)
+estimates store iv_men
+
+*(7) Women only
+ivreghdfe dis_any race_black race_other ethn_hisp (educ_years = csl_17 csl_18) ///
+    if female==1 [pw=perwt], absorb($FE) cluster(stfips)
+estimates store iv_women
+
+*(8) State-specific linear birth-cohort trends
+ivreghdfe dis_any $X (educ_years = csl_17 csl_18) [pw=perwt], ///
+    absorb(stfips##c.birthyr birthyr year) cluster(stfips)
+estimates store iv_trends
+
+*(9) Each type of disability separately
+foreach d in dis_cog dis_phy dis_live dis_care dis_sens {
+    ivreghdfe `d' $X (educ_years = csl_17 csl_18) [pw=perwt], absorb($FE) cluster(stfips)
+    estimates store iv_`d'
+}
+
+*SUMMARY:
+di _n "=================== SUMMARY OF RESULTS ==================="
+count
+sum dis_any educ_years [aw=perwt]
+tabstat educ_years dis_any [aw=perwt], by(drop) stat(mean n)
+di "First-stage F (csl_17, csl_18 jointly): " %6.2f F_first
+
+*First stage and reduced form (coefficients on the laws)
+estimates table first reduced, keep(csl_17 csl_18) b(%9.4f) se(%9.4f) stats(N)
+
+*OLS vs 2SLS (coefficient on years of education)
+estimates table ols_naive ols_fe iv, keep(educ_years) b(%9.4f) se(%9.4f) stats(N widstat)
+
+*Robustness, 2SLS (coefficient on years of education)
+estimates table iv_men iv_women iv_trends, keep(educ_years) b(%9.4f) se(%9.4f) stats(N widstat)
+estimates table iv_dis_cog iv_dis_phy iv_dis_live iv_dis_care iv_dis_sens, ///
+    keep(educ_years) b(%9.4f) se(%9.4f) stats(N)
+di "=========================================================="
+
+
+*==================================================
+* TABLES AND FIGURES
+*==================================================
+
+capture mkdir "${path}/Exhibits"
+
+* Install table export package if needed
+capture which esttab
+if _rc ssc install estout
+
+*Table 1: Summary Statistics
+
+estpost summarize dis_any educ_years age ///
+    dis_cog dis_phy dis_live dis_care dis_sens ///
+    female race_black race_other ethn_hisp ///
+    csl_17 csl_18 [aw=perwt]
+
+esttab using "${path}/Exhibits/Table1.rtf", replace ///
+    cells("mean(fmt(3)) sd(fmt(3)) min(fmt(1)) max(fmt(1)) count(fmt(0))") ///
+    nonumber nomtitle noobs ///
+    collabels("Mean" "Std. Dev." "Min" "Max" "N") ///
+    varlabels(dis_any "Any disability" ///
+    educ_years "Years of education" ///
+    age "Age" ///
+    dis_cog "Cognitive difficulty" ///
+    dis_phy "Physical difficulty" ///
+    dis_live "Independent living difficulty" ///
+    dis_care "Self-care difficulty" ///
+    dis_sens "Sensory difficulty" ///
+    female "Female" ///
+    race_black "Black" ///
+    race_other "Other race" ///
+    ethn_hisp "Hispanic" ///
+    csl_17 "CSL age 17" ///
+    csl_18 "CSL age 18+") ///
+    title("Table 1. Summary Statistics") ///
+    addnotes("Sample: U.S.-born adults aged 25-64." ///
+    "The unit of observation is an individual." ///
+    "Summary statistics are weighted using ACS person-level weights." ///
+    "Observation counts are unweighted.")
+	
+*Table 2: First Stage and Reduced Form
+
+estimates restore first
+estadd scalar firstF = F_first, replace
+estimates store first
+
+esttab first reduced using ///
+    "${path}/Exhibits/Table2.rtf", replace ///
+    keep(csl_17 csl_18) ///
+    b(4) se(4) ///
+    star(* 0.10 ** 0.05 *** 0.01) ///
+    mtitles("First Stage" "Reduced Form") ///
+    varlabels(csl_17 "CSL age 17" ///
+              csl_18 "CSL age 18+") ///
+    stats(N firstF, fmt(0 2) ///
+    labels("Observations" "First-stage F-statistic")) ///
+    title("Table 2. First-Stage and Reduced-Form Estimates") ///
+    addnotes("Sample: U.S.-born adults aged 25-64." ///
+    "The unit of observation is an individual." ///
+    "Dependent variables are years of education (1) and any disability (2)." ///
+    "Reference category: minimum school-leaving age of 16 or younger." ///
+    "Both models include demographic controls and state-of-birth," ///
+    "birth-year, and survey-year fixed effects." ///
+    "Regressions are weighted using ACS person-level weights." ///
+    "Standard errors clustered by state of birth are in parentheses.")
+	
+*Table 3: OLS and 2SLS Results
+
+esttab ols_naive ols_fe iv using ///
+    "${path}/Exhibits/Table3.rtf", replace ///
+    keep(educ_years) ///
+    b(4) se(4) ///
+    star(* 0.10 ** 0.05 *** 0.01) ///
+    mtitles("Naive OLS" "Controlled OLS" "2SLS") ///
+    varlabels(educ_years "Years of education") ///
+    stats(N widstat, fmt(0 2) ///
+    labels("Observations" "Weak identification F-statistic")) ///
+    title("Table 3. Educational Attainment and Disability") ///
+    addnotes("Sample: U.S.-born adults aged 25-64." ///
+    "The unit of observation is an individual." ///
+    "The dependent variable indicates any of the five disability types." ///
+    "Columns (2) and (3) include demographic controls and state-of-birth," ///
+    "birth-year, and survey-year fixed effects." ///
+    "Column (1) does not include controls or fixed effects." ///
+    "Regressions are weighted using ACS person-level weights." ///
+    "Standard errors clustered by state of birth are in parentheses." ///
+    "Conventional IV inference is limited by weak instruments.")
+	
+*Table 4: Robustness Checks
+
+esttab iv iv_men iv_women iv_trends using ///
+    "${path}/Exhibits/Table4.rtf", replace ///
+    keep(educ_years) ///
+    b(4) se(4) ///
+    star(* 0.10 ** 0.05 *** 0.01) ///
+    mtitles("Baseline" "Men" "Women" "State Trends") ///
+    varlabels(educ_years "Years of education") ///
+    stats(N widstat, fmt(0 2) ///
+    labels("Observations" "Weak identification F-statistic")) ///
+    title("Table 4. Robustness and Gender Heterogeneity") ///
+    addnotes("Sample: U.S.-born adults aged 25-64." ///
+    "The unit of observation is an individual." ///
+    "The dependent variable indicates any of the five disability types." ///
+    "All models are estimated using 2SLS." ///
+    "Models include applicable demographic controls and state-of-birth," ///
+    "birth-year, and survey-year fixed effects." ///
+    "Gender controls are omitted from gender-specific regressions." ///
+    "Column (4) includes state-specific linear birth-cohort trends." ///
+    "Regressions are weighted using ACS person-level weights." ///
+    "Standard errors clustered by state of birth are in parentheses." ///
+    "Conventional IV inference is limited by weak instruments.")
+	
+*Table 5: Individual Disability Outcomes
+
+esttab iv_dis_cog iv_dis_phy iv_dis_live ///
+    iv_dis_care iv_dis_sens using ///
+    "${path}/Exhibits/Table5.rtf", replace ///
+    keep(educ_years) ///
+    b(4) se(4) ///
+    star(* 0.10 ** 0.05 *** 0.01) ///
+    mtitles("Cognitive" "Physical" "Independent Living" ///
+            "Self-Care" "Sensory") ///
+    varlabels(educ_years "Years of education") ///
+    stats(N widstat, fmt(0 2) ///
+    labels("Observations" "Weak identification F-statistic")) ///
+    title("Table 5. 2SLS Estimates by Disability Type") ///
+    addnotes("Sample: U.S.-born adults aged 25-64." ///
+    "The unit of observation is an individual." ///
+    "Each column represents a separate 2SLS regression using" ///
+    "the specified disability category as the dependent variable." ///
+    "All models include demographic controls and state-of-birth," ///
+    "birth-year, and survey-year fixed effects." ///
+    "Regressions are weighted using ACS person-level weights." ///
+    "Standard errors clustered by state of birth are in parentheses." ///
+    "Conventional IV inference is limited by weak instruments.")
+	
+*Figure 1: Education by School-Leaving Age
+
+graph bar (mean) educ_years [aw=perwt], ///
+    over(drop) ///
+    title("Figure 1. Average Educational Attainment") ///
+    subtitle("By Minimum School-Leaving Age") ///
+    ytitle("Years of Education") ///
+    b1title("Minimum School-Leaving Age") ///
+    ylabel(0(2)16) ///
+    blabel(bar, format(%4.2f)) ///
+    bar(1, color(navy)) ///
+    graphregion(color(white)) ///
+    note("Sample: U.S.-born adults aged 25-64." ///
+    "Means are weighted using ACS person-level weights." ///
+    "Unit of observation: individual.", size(vsmall))
+
+graph export "${path}/Exhibits/Figure1.png", ///
+    replace width(2400)
+	
+*Figure 2: Disability by School-Leaving Age
+
+capture drop disability_pct
+gen disability_pct = dis_any * 100
+
+graph bar (mean) disability_pct [aw=perwt], ///
+    over(drop) ///
+    title("Figure 2. Disability Prevalence") ///
+    subtitle("By Minimum School-Leaving Age") ///
+    ytitle("Disability Prevalence (%)") ///
+    b1title("Minimum School-Leaving Age") ///
+    ylabel(0(5)20) ///
+    blabel(bar, format(%4.2f)) ///
+    bar(1, color(navy)) ///
+    graphregion(color(white)) ///
+    note("Sample: U.S.-born adults aged 25-64." ///
+    "Disability is defined as reporting at least one of five disability types." ///
+    "Means are weighted using ACS person-level weights." ///
+    "Unit of observation: individual.", size(vsmall))
+
+graph export "${path}/Exhibits/Figure2.png", ///
+    replace width(2400)
+
+capture log close
